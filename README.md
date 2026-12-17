@@ -1,6 +1,6 @@
 # Capt-Production — sous-titres automatiques
 
-Pipeline : dossier Drive « Ajouter les sous-titres » → n8n (workflow *Devpost-Workflow*) → ce dépôt (GitHub Actions, workflow *Sous-titres*) → Supabase → validation par e-mail → dépôt dans Drive.
+Pipeline : vidéo importée sur Oncue → n8n (workflow *Devpost-Workflow*) → ce dépôt (GitHub Actions, workflow *Sous-titres*) : transcription puis rendu → contrôle qualité dans n8n → nouvelle version sur Oncue, « Requiert validation ». Si le rendu est refusé ou non vérifiable, il n'est pas publié : alerte par e-mail et dans Oncue.
 
 ## Organisation du dépôt
 
