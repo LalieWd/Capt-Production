@@ -811,8 +811,121 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             pass  # l'interligne est gere par la police ; valeur gardee pour usage futur
         lignes.append(f"Dialogue: 0,{temps_ass(b['debut'])},{temps_ass(b['fin'])},Defaut,,0,0,0,,{{{debut_tag}}}{corps}")
         b["_haut"] = (cx, cy - sum(taille * e * 1.05 for e in echelles) / 2)     # haut du bloc (emoji au-dessus)
+    if mv_marque:
+        cadre = metriques_boite_valeur(style_marque)
+        if cadre:
+            cadre.update(taille=taille, marge=6 * k, largeur=largeur)
+        lignes = separer_boites_valeur(lignes, cadre)
     lignes = generer_bandeaux(titres, style_marque, largeur, hauteur, dossier_polices) + lignes
     return entete + "\n".join(lignes) + "\n"
+
+
+_SEGMENT_VALEUR = re.compile(r"(\{\\rValeur.*?\{\\rDefaut\})")
+_ALPHAS = re.compile(r"\\([134])a&H[0-9A-Fa-f]{2}&")
+_ALPHAS_BOITE = re.compile(r"\\([34])a&H[0-9A-Fa-f]{2}&")
+_ALPHA_1 = re.compile(r"\\1a&H[0-9A-Fa-f]{2}&")
+_BLOCS_TAGS = re.compile(r"\{([^}]*)\}")
+
+
+def _masquer(segment, motif, ajout):
+    """Rend invisibles (alpha FF) les couches visees d'un segment ASS, animations comprises."""
+    segment = motif.sub(lambda m: m.group(0)[:-3] + "FF&", segment)
+    segment = _BLOCS_TAGS.sub(lambda m: "{" + m.group(1) + ajout + "}", segment)
+    return "{" + ajout + "}" + segment
+
+
+def metriques_boite_valeur(style):
+    """Proportions de la police (par rapport a la taille ASS) pour recadrer les boites de mise en valeur.
+
+    libass dessine la boite sur toute la hauteur declaree par la police (ascendante + descendante) :
+    avec une police manuscrite (Pacifico...) elle fait trois fois la hauteur des lettres. On garde donc
+    seulement la bande qui va du haut des capitales a un peu sous la ligne de base. None si mesure impossible."""
+    f = police_mesure(style)
+    if not f or not _pil_dispo():
+        return None
+    try:
+        from PIL import ImageFont
+        ft = ImageFont.truetype(f, 200)
+        asc, desc = ft.getmetrics()
+        capitale = -ft.getbbox("H", anchor="ls")[1]
+        if asc <= 0 or capitale <= 0:
+            return None
+        return {"ascendante": asc / (asc + desc), "capitale": capitale / (asc + desc)}
+    except Exception:
+        return None
+
+
+_FSCY = re.compile(r"\\fscy(\d+)")
+_MOVE = re.compile(r"\\move\(([-\d.]+),([-\d.]+),([-\d.]+),([-\d.]+),(\d+),(\d+)\)")
+_POS = re.compile(r"\\pos\(([-\d.]+),([-\d.]+)\)")
+
+
+def _echelle_statique(bloc):
+    """Echelle (%) d'un mot une fois son animation finie : derniere valeur \\fscy du bloc de balises."""
+    valeurs = _FSCY.findall(bloc)
+    return int(valeurs[-1]) / 100 if valeurs else 1.0
+
+
+def _decoupe_boite(tete, texte_mots, mots_valeur, cadre):
+    """Balise \\clip qui ne garde de la boite que la hauteur des lettres (suit le glissement du bloc)."""
+    m, p = _MOVE.search(tete), _POS.search(tete)
+    if not (m or p) or "\\an8" not in tete:
+        return ""
+    ech_ligne = max([_echelle_statique(b) for b in _BLOCS_TAGS.findall(texte_mots)] or [1.0])
+    ech_mot = max(_echelle_statique(b) for b in mots_valeur)
+    t, marge = cadre["taille"], cadre["marge"]
+
+    def rect(y):
+        base = y + cadre["ascendante"] * t * ech_ligne
+        haut = base - cadre["capitale"] * t * ech_mot - marge
+        bas = base + 0.22 * cadre["capitale"] * t * ech_mot + marge
+        return f"\\clip(0,{haut:.0f},{cadre['largeur']:.0f},{bas:.0f})"
+
+    if m:
+        y1, y2, t1, t2 = float(m.group(2)), float(m.group(4)), m.group(5), m.group(6)
+        return rect(y1) + f"\\t({t1},{t2},{rect(y2)})"
+    return rect(float(p.group(2)))
+
+
+def separer_boites_valeur(lignes, cadre=None):
+    """Mise en valeur : les boites colorees passent sous tout le texte.
+
+    Chaque ligne de sous-titre est posee sur la couche 1. Une ligne qui contient un mot mis en valeur
+    est doublee sur la couche 0, ou seule la boite reste visible. Ainsi une boite ne cache jamais
+    un mot d'une autre ligne. Sans mot mis en valeur, rien ne change."""
+    if not any("\\rValeur" in l for l in lignes):
+        return lignes
+    resultat = []
+    for l in lignes:
+        if not l.startswith("Dialogue: 0,"):
+            resultat.append(l)
+            continue
+        champs = l.split(",", 9)                      # les 9 premiers champs, puis le texte
+        entete, texte = ",".join(champs[:9]), champs[9]
+        entete_texte = "Dialogue: 1," + entete[len("Dialogue: 0,"):]
+        if "\\rValeur" not in texte:
+            resultat.append(entete_texte + "," + texte)
+            continue
+        morceaux = _SEGMENT_VALEUR.split(texte)
+        boite, lettres = [], []
+        for i, m in enumerate(morceaux):
+            if i % 2:      # mot mis en valeur
+                boite.append(_masquer(m, _ALPHA_1, "\\1a&HFF&"))
+                lettres.append(_masquer(m, _ALPHAS_BOITE, "\\3a&HFF&\\4a&HFF&"))
+            elif m:
+                tete = ""
+                if i == 0 and m.startswith("{") and "}" in m:     # balises de position de la ligne
+                    tete, m = m[:m.index("}") + 1], m[m.index("}") + 1:]
+                boite.append(tete + (_masquer(m, _ALPHAS, "\\1a&HFF&\\3a&HFF&\\4a&HFF&") if m else ""))
+                lettres.append(tete + m)
+        if cadre:          # boite recadree sur la hauteur des lettres
+            decoupe = _decoupe_boite(boite[0] if boite and boite[0].startswith("{\\an") else "", texte,
+                                     [b for b in _BLOCS_TAGS.findall(texte) if b.startswith("\\rValeur")], cadre)
+            if decoupe and boite and boite[0].startswith("{\\an"):
+                boite[0] = boite[0].replace("}", decoupe + "}", 1)
+        resultat.append(entete + "," + "".join(boite))
+        resultat.append(entete_texte + "," + "".join(lettres))
+    return resultat
 
 
 def _rect_arrondi(w, h, r):
