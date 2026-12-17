@@ -334,6 +334,12 @@ def limiter_mots_cles(blocs, style):
         marques.sort(key=lambda w: (0 if w.get("cle_forcee") else 1, mots.index(w)))
         for w in marques[mc.get("max_par_bloc", 1):]:
             w["cle"] = None
+        if mc.get("couleurs_tournantes"):      # Oncue : 3 couleurs de mots-cles a tour de role
+            for w in marques[:mc.get("max_par_bloc", 1)]:
+                if w.get("cle") and not w.get("cle_forcee"):
+                    w["cle"] = ("accent", "principal", "secondaire")[limiter_mots_cles.tour % 3]
+                    limiter_mots_cles.tour += 1
+            continue
         bleu_max = mc.get("bleu_max_par_bloc")
         if bleu_max is not None:
             n = 0
@@ -342,6 +348,86 @@ def limiter_mots_cles(blocs, style):
                     n += 1
                     if n > bleu_max and not w.get("cle_forcee"):
                         w["cle"] = "principal"
+
+
+limiter_mots_cles.tour = 0
+
+
+# ---------- reglages Oncue (tous optionnels : absents = rendu inchange) ----------
+def appliquer_casse(texte, p):
+    """casse : « majuscules », « minuscules », sinon le texte tel quel."""
+    casse = p.get("casse")
+    if casse == "majuscules":
+        return texte.upper()
+    if casse == "minuscules":
+        return texte.lower()
+    return texte
+
+
+def reglages_mise_en_valeur(style):
+    """Texte mis en valeur (mots-cles) : texte et fond colores. None si desactive."""
+    mv = style.get("mise_en_valeur")
+    if not isinstance(mv, dict) or not mv.get("actif"):
+        return None
+    return {"couleur_texte": mv.get("couleur_texte") or "#FFFFFF", "couleur_fond": mv.get("couleur_fond") or "#FF1010",
+            "ombre": bool(mv.get("ombre", True)), "animation": mv.get("animation") or "aucune"}
+
+
+def mode_du_bloc(mode, an, index):
+    """Variantes d'animation : un bloc sur trois change d'animation des mots (progressive, pop, rebond)."""
+    if an.get("variantes") and mode in ("statique", "progressive", "pop", "rebond"):
+        return ("progressive", "pop", "rebond")[index % 3]
+    return mode
+
+
+def tags_mot_anime(mode, col, echelle, a, fade, a_ombre):
+    """Animation d'un mot quand il est prononce : None si le mode ne concerne pas le mot."""
+    if mode == "pop":
+        return (f"\\1c{couleur_ass(col)}\\1a&HFF&\\3a&HFF&\\4a&HFF&\\fscx{int(echelle * .6)}\\fscy{int(echelle * .6)}"
+                f"\\t({a},{a + 1},\\1a&H00&\\3a&H00&\\4a{a_ombre})\\t({a},{a + fade + 60},\\fscx{echelle}\\fscy{echelle})")
+    if mode == "rebond":      # le mot arrive petit, depasse sa taille puis s'y pose
+        haut = int(echelle * 1.18)
+        return (f"\\1c{couleur_ass(col)}\\1a&HFF&\\3a&HFF&\\4a&HFF&\\fscx{int(echelle * .5)}\\fscy{int(echelle * .5)}"
+                f"\\t({a},{a + 1},\\1a&H00&\\3a&H00&\\4a{a_ombre})\\t({a},{a + fade + 40},\\fscx{haut}\\fscy{haut})"
+                f"\\t({a + fade + 40},{a + fade + 140},\\fscx{echelle}\\fscy{echelle})")
+    return None
+
+
+def style_mise_en_valeur(nom_police, taille, gras, mv, k):
+    """Style ASS « Valeur » : boite opaque (BorderStyle 3) derriere les mots mis en valeur."""
+    marge = 10 * k
+    ombre = 3 * k if mv["ombre"] else 0
+    return (f"Style: Valeur,{nom_police},{taille:.1f},{couleur_ass(mv['couleur_texte'])},{couleur_ass(mv['couleur_texte'])},"
+            f"{couleur_ass(mv['couleur_fond'])},{couleur_ass('#000000', 140)},{gras},0,0,0,100,100,0,0,3,{marge:.1f},{ombre:.1f},5,10,10,10,1")
+
+
+# ---------- emojis (Oncue) ----------
+# libass n'affiche pas les emojis en couleur : on incruste une image Twemoji (72x72) au-dessus du bloc.
+TWEMOJI = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/{}.png"
+
+
+def code_twemoji(emoji):
+    """Nom de fichier Twemoji d'un emoji : codes hexadecimaux joints par « - » (sans FE0F sauf sequences ZWJ)."""
+    codes = [f"{ord(ch):x}" for ch in emoji]
+    if "200d" not in codes:
+        codes = [c for c in codes if c != "fe0f"]
+    return "-".join(codes)
+
+
+def emojis_a_incruster(blocs, style, hauteur):
+    """[(debut, fin, x_centre, y_haut, taille_px, emoji)] pour les blocs qui ont un emoji (contenu.emojis actif)."""
+    if not style.get("contenu", {}).get("emojis"):
+        return []
+    k = hauteur / style["resolution"][1]
+    cote = int(round(taille_ass(style["police"]) * k * 1.25))
+    out = []
+    for b in blocs:
+        e = (b.get("emoji") or "").strip()
+        if not e or "_haut" not in b:
+            continue
+        x, y = b["_haut"]
+        out.append((b["debut"], b["fin"], int(x - cote / 2), int(max(0, y - cote - 12 * k)), cote, e))
+    return out[:40]
 
 
 # ---------- gamme « animation » : impact ----------
@@ -528,7 +614,8 @@ def couper_blocs_trop_longs(blocs, style):
                 meilleur, score = k, s
         a, c = mots[:meilleur], mots[meilleur:]
         for morceau in (a, c):
-            traiter({"debut": morceau[0]["debut"], "fin": morceau[-1]["fin"], "mots": morceau, "genre": b.get("genre")})
+            traiter({"debut": morceau[0]["debut"], "fin": morceau[-1]["fin"], "mots": morceau, "genre": b.get("genre"),
+                     "emoji": b.get("emoji") if morceau is a else None})
 
     for b in blocs:
         traiter(b)
@@ -583,6 +670,8 @@ def generer_ass(blocs, style, largeur, hauteur, nom_police, titres=None, dossier
         decalage, back = 0, couleur_ass("#000000", 255)
         a_ombre = "&HFF&"
 
+    mv_marque = reglages_mise_en_valeur(style)
+    style_valeur = style_mise_en_valeur(nom_police, taille, gras, mv_marque, k) if mv_marque else ""
     entete = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {largeur}
@@ -593,19 +682,25 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Defaut,{nom_police},{taille:.1f},{couleur_ass(c['texte'])},{couleur_ass(c['texte'])},{couleur_contour},{back},{gras},0,0,0,100,100,0,0,1,{epaisseur:.1f},{decalage:.1f},5,10,10,10,1
+{style_valeur}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lignes = []
     style_marque = style
-    for b in blocs:
+    for index_bloc, b in enumerate(blocs):
         b0 = b["debut"]
         genre = b.get("genre")
         style = style_genre(style_marque, genre, (modeles_genres or {}).get(genre)) if genre in GENRES else style_marque
         p, c, an = style["police"], style["couleurs"], style["animation"]
         mode = an.get("mode", "statique")
+        if genre not in GENRES:
+            mode = mode_du_bloc(mode, an, index_bloc)
         fade = int(an.get("duree_fade_ms", 150))
+        # entree du bloc : fondu (defaut), glissement (avec n'importe quelle animation des mots), pop (bloc statique)
+        anim_bloc = an.get("bloc") if (mode == "statique" or an.get("bloc") == "glissement") else None
+        mv = reglages_mise_en_valeur(style)
         gras = -1 if p.get("gras", p.get("graisse", "").lower() in ("bold", "black", "heavy")) else 0
         ft = taille_ass(p) / taille_ass(style_marque["police"])      # taille du genre / taille de la marque
         for w in b["mots"]:
@@ -624,7 +719,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             parts = []
             echelles.append(reduction * ft * max([(w.get("impact_echelle", 1.0) if w.get("impact") else (style["mots_cles"]["echelle"] if w.get("cle") else 1)) for w in ligne]))
             for w in ligne:
-                texte = w["mot"].upper() if p.get("casse") == "majuscules" else w["mot"]
+                texte = appliquer_casse(w["mot"], p)
                 texte = texte.replace("{", "(").replace("}", ")")
                 if style.get("contenu", {}).get("espace_insecable_avant"):
                     signes = re.escape(style["contenu"]["espace_insecable_avant"])
@@ -657,9 +752,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         tags += f"\\fn{nom_police}\\b{abs(gras)}"
                 if mode == "progressive":
                     tags += f"\\1a&HFF&\\3a&HFF&\\4a&HFF&\\t({a},{a + fade},\\1a&H00&\\3a&H00&\\4a{a_ombre})"
-                elif mode == "pop":
-                    tags = (f"\\1c{couleur_ass(col)}\\1a&HFF&\\3a&HFF&\\4a&HFF&\\fscx{int(echelle * .6)}\\fscy{int(echelle * .6)}"
-                            f"\\t({a},{a + 1},\\1a&H00&\\3a&H00&\\4a{a_ombre})\\t({a},{a + fade + 60},\\fscx{echelle}\\fscy{echelle})")
+                elif mode in ("pop", "rebond"):
+                    tags = tags_mot_anime(mode, col, echelle, a, fade, a_ombre)
                 elif mode == "karaoke":
                     # mots a venir : gris ; mot prononce : couleur d'accent de la marque ; mots deja dits : restent allumes
                     inactif = couleur_ass(c.get("texte_inactif", c["texte"]))
@@ -673,6 +767,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         pg = reglages_impact(style).get("police_gras") or {}
                         if pg.get("famille"):
                             tags += f"\\fn{pg['famille']}"
+                if anim_bloc == "pop":       # le bloc entier grandit a son apparition
+                    tags += f"\\fscx{int(echelle * .8)}\\fscy{int(echelle * .8)}\\t(0,{fade + 60},\\fscx{echelle}\\fscy{echelle})"
+                if mv and cle and not imp:   # texte mis en valeur : boite coloree derriere le mot-cle
+                    anim_mv = mv["animation"]
+                    if mode == "karaoke":     # mot mis en valeur : couleur fixe, sans changement de couleur karaoke
+                        tags = f"\\rValeur\\1c{couleur_ass(mv['couleur_texte'])}\\fscx{echelle}\\fscy{echelle}"
+                    else:
+                        tags = "\\rValeur" + tags.replace(f"\\1c{couleur_ass(col)}", f"\\1c{couleur_ass(mv['couleur_texte'])}")
+                    if anim_mv in ("pop", "rebond", "zoom"):
+                        fin_anim = fin_mot if anim_mv == "zoom" else a + 160
+                        haut = int(echelle * (1.1 if anim_mv == "zoom" else 1.2))
+                        tags += f"\\t({a},{(a + fin_anim) // 2},\\fscx{haut}\\fscy{haut})\\t({(a + fin_anim) // 2},{fin_anim},\\fscx{echelle}\\fscy{echelle})"
+                    texte = texte + "{\\rDefaut}"
                 if imp:
                     tags += police_impact
                     if reglages_impact(style).get("animation") == "pop" and mode in ("statique", "progressive"):
@@ -687,20 +794,138 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             for li, (morceau, ech) in enumerate(zip(morceaux, echelles)):
                 baseline = (ml["baseline_ligne1_y_px"] + li * ml.get("ecart_baselines_px", 72)) * k
                 y = baseline - 0.763 * taille * ech
-                tag = f"\\an8\\pos({cx:.0f},{y:.0f})" + tags_lisibilite(style_marque, b, k)
-                if mode == "statique":
+                tag = (f"\\an8\\move({cx:.0f},{y + 40 * k:.0f},{cx:.0f},{y:.0f},0,{fade + 80})" if anim_bloc == "glissement"
+                       else f"\\an8\\pos({cx:.0f},{y:.0f})") + tags_lisibilite(style_marque, b, k)
+                if mode == "statique" and anim_bloc != "aucune":
                     tag += f"\\fad({fade},{int(fade * .7)})"
                 lignes.append(f"Dialogue: 0,{temps_ass(b['debut'])},{temps_ass(b['fin'])},Defaut,,0,0,0,,{{{tag}}}{morceau}")
+                if li == 0:
+                    b["_haut"] = (cx, y)      # haut du bloc : sert a placer l'emoji au-dessus
             continue
         corps = "\\N".join(morceaux)
-        debut_tag = f"\\an5\\pos({cx:.0f},{cy:.0f})" + tags_lisibilite(style_marque, b, k)
-        if mode == "statique":
+        debut_tag = (f"\\an5\\move({cx:.0f},{cy + 40 * k:.0f},{cx:.0f},{cy:.0f},0,{fade + 80})" if anim_bloc == "glissement"
+                     else f"\\an5\\pos({cx:.0f},{cy:.0f})") + tags_lisibilite(style_marque, b, k)
+        if mode == "statique" and anim_bloc != "aucune":
             debut_tag += f"\\fad({fade},{int(fade * .7)})"
         if ml.get("interligne", 1) != 1:
             pass  # l'interligne est gere par la police ; valeur gardee pour usage futur
         lignes.append(f"Dialogue: 0,{temps_ass(b['debut'])},{temps_ass(b['fin'])},Defaut,,0,0,0,,{{{debut_tag}}}{corps}")
+        b["_haut"] = (cx, cy - sum(taille * e * 1.05 for e in echelles) / 2)     # haut du bloc (emoji au-dessus)
+    if mv_marque:
+        cadre = metriques_boite_valeur(style_marque)
+        if cadre:
+            cadre.update(taille=taille, marge=6 * k, largeur=largeur)
+        lignes = separer_boites_valeur(lignes, cadre)
     lignes = generer_bandeaux(titres, style_marque, largeur, hauteur, dossier_polices) + lignes
     return entete + "\n".join(lignes) + "\n"
+
+
+_SEGMENT_VALEUR = re.compile(r"(\{\\rValeur.*?\{\\rDefaut\})")
+_ALPHAS = re.compile(r"\\([134])a&H[0-9A-Fa-f]{2}&")
+_ALPHAS_BOITE = re.compile(r"\\([34])a&H[0-9A-Fa-f]{2}&")
+_ALPHA_1 = re.compile(r"\\1a&H[0-9A-Fa-f]{2}&")
+_BLOCS_TAGS = re.compile(r"\{([^}]*)\}")
+
+
+def _masquer(segment, motif, ajout):
+    """Rend invisibles (alpha FF) les couches visees d'un segment ASS, animations comprises."""
+    segment = motif.sub(lambda m: m.group(0)[:-3] + "FF&", segment)
+    segment = _BLOCS_TAGS.sub(lambda m: "{" + m.group(1) + ajout + "}", segment)
+    return "{" + ajout + "}" + segment
+
+
+def metriques_boite_valeur(style):
+    """Proportions de la police (par rapport a la taille ASS) pour recadrer les boites de mise en valeur.
+
+    libass dessine la boite sur toute la hauteur declaree par la police (ascendante + descendante) :
+    avec une police manuscrite (Pacifico...) elle fait trois fois la hauteur des lettres. On garde donc
+    seulement la bande qui va du haut des capitales a un peu sous la ligne de base. None si mesure impossible."""
+    f = police_mesure(style)
+    if not f or not _pil_dispo():
+        return None
+    try:
+        from PIL import ImageFont
+        ft = ImageFont.truetype(f, 200)
+        asc, desc = ft.getmetrics()
+        capitale = -ft.getbbox("H", anchor="ls")[1]
+        if asc <= 0 or capitale <= 0:
+            return None
+        return {"ascendante": asc / (asc + desc), "capitale": capitale / (asc + desc)}
+    except Exception:
+        return None
+
+
+_FSCY = re.compile(r"\\fscy(\d+)")
+_MOVE = re.compile(r"\\move\(([-\d.]+),([-\d.]+),([-\d.]+),([-\d.]+),(\d+),(\d+)\)")
+_POS = re.compile(r"\\pos\(([-\d.]+),([-\d.]+)\)")
+
+
+def _echelle_statique(bloc):
+    """Echelle (%) d'un mot une fois son animation finie : derniere valeur \\fscy du bloc de balises."""
+    valeurs = _FSCY.findall(bloc)
+    return int(valeurs[-1]) / 100 if valeurs else 1.0
+
+
+def _decoupe_boite(tete, texte_mots, mots_valeur, cadre):
+    """Balise \\clip qui ne garde de la boite que la hauteur des lettres (suit le glissement du bloc)."""
+    m, p = _MOVE.search(tete), _POS.search(tete)
+    if not (m or p) or "\\an8" not in tete:
+        return ""
+    ech_ligne = max([_echelle_statique(b) for b in _BLOCS_TAGS.findall(texte_mots)] or [1.0])
+    ech_mot = max(_echelle_statique(b) for b in mots_valeur)
+    t, marge = cadre["taille"], cadre["marge"]
+
+    def rect(y):
+        base = y + cadre["ascendante"] * t * ech_ligne
+        haut = base - cadre["capitale"] * t * ech_mot - marge
+        bas = base + 0.22 * cadre["capitale"] * t * ech_mot + marge
+        return f"\\clip(0,{haut:.0f},{cadre['largeur']:.0f},{bas:.0f})"
+
+    if m:
+        y1, y2, t1, t2 = float(m.group(2)), float(m.group(4)), m.group(5), m.group(6)
+        return rect(y1) + f"\\t({t1},{t2},{rect(y2)})"
+    return rect(float(p.group(2)))
+
+
+def separer_boites_valeur(lignes, cadre=None):
+    """Mise en valeur : les boites colorees passent sous tout le texte.
+
+    Chaque ligne de sous-titre est posee sur la couche 1. Une ligne qui contient un mot mis en valeur
+    est doublee sur la couche 0, ou seule la boite reste visible. Ainsi une boite ne cache jamais
+    un mot d'une autre ligne. Sans mot mis en valeur, rien ne change."""
+    if not any("\\rValeur" in l for l in lignes):
+        return lignes
+    resultat = []
+    for l in lignes:
+        if not l.startswith("Dialogue: 0,"):
+            resultat.append(l)
+            continue
+        champs = l.split(",", 9)                      # les 9 premiers champs, puis le texte
+        entete, texte = ",".join(champs[:9]), champs[9]
+        entete_texte = "Dialogue: 1," + entete[len("Dialogue: 0,"):]
+        if "\\rValeur" not in texte:
+            resultat.append(entete_texte + "," + texte)
+            continue
+        morceaux = _SEGMENT_VALEUR.split(texte)
+        boite, lettres = [], []
+        for i, m in enumerate(morceaux):
+            if i % 2:      # mot mis en valeur
+                boite.append(_masquer(m, _ALPHA_1, "\\1a&HFF&"))
+                lettres.append(_masquer(m, _ALPHAS_BOITE, "\\3a&HFF&\\4a&HFF&"))
+            elif m:
+                tete = ""
+                if i == 0 and m.startswith("{") and "}" in m:     # balises de position de la ligne
+                    tete, m = m[:m.index("}") + 1], m[m.index("}") + 1:]
+                boite.append(tete + (_masquer(m, _ALPHAS, "\\1a&HFF&\\3a&HFF&\\4a&HFF&") if m else ""))
+                lettres.append(tete + m)
+        if cadre:          # boite recadree sur la hauteur des lettres
+            decoupe = _decoupe_boite(boite[0] if boite and boite[0].startswith("{\\an") else "", texte,
+                                     [b for b in _BLOCS_TAGS.findall(texte) if b.startswith("\\rValeur")], cadre)
+            if decoupe and boite and boite[0].startswith("{\\an"):
+                boite[0] = boite[0].replace("}", decoupe + "}", 1)
+        resultat.append(entete + "," + "".join(boite))
+        resultat.append(entete_texte + "," + "".join(lettres))
+    return resultat
 
 
 def _rect_arrondi(w, h, r):
