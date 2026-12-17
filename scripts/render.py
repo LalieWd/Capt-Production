@@ -3,7 +3,7 @@
 Les mots arrivent sous la forme [{"mot": "Dans", "debut": 1.24, "fin": 1.41, "cle": None}, ...].
 Les timings ne sont jamais inventes : ils viennent de Whisper.
 """
-import json, os, re, unicodedata
+import itertools, json, os, re, unicodedata
 
 NO_CUT_AFTER = {"le", "la", "les", "l'", "un", "une", "des", "de", "du", "d'", "au", "aux", "a", "à",
                 "en", "dans", "sur", "pour", "avec", "sans", "par", "ce", "cette", "ces", "mon", "ma",
@@ -263,23 +263,38 @@ def fusionner_petits_blocs(blocs, max_mots):
 
 
 def repartir_lignes(bloc, style):
-    """Retourne une liste de lignes (listes de mots) : 1 ligne si ca tient, sinon coupe equilibree."""
+    """Retourne une liste de lignes (listes de mots) : 1 ligne si ca tient, sinon coupe equilibree
+    sur le moins de lignes possible, sans depasser lignes_max (reglage « Nombre de lignes » de l'editeur)."""
     ml = style["mise_en_page"]
     taille = taille_em(style["police"]) * 1.056  # = ancien 66 : decoupes inchangees
-    if ml["lignes_max"] < 2 or len(bloc) < 2 or largeur_ligne(bloc, style, taille) <= ml["largeur_max_px"]:
+    n_max = max(1, int(ml.get("lignes_max", 2) or 1))
+    if n_max < 2 or len(bloc) < 2 or largeur_ligne(bloc, style, taille) <= ml["largeur_max_px"]:
         return [bloc]
-    meilleur, score = None, None
-    for k in range(1, len(bloc)):
-        if not peut_couper_apres(bloc[k - 1]):
+    coupes = [k for k in range(1, len(bloc)) if peut_couper_apres(bloc[k - 1])]
+
+    def meilleure(n):
+        """Coupe en n lignes qui minimise la ligne la plus large (premiere trouvee en cas d'egalite)."""
+        meilleur, score = None, None
+        for ks in itertools.combinations(coupes, n - 1):
+            bornes = (0,) + ks + (len(bloc),)
+            s = max(largeur_ligne(bloc[a:b], style, taille) for a, b in zip(bornes, bornes[1:]))
+            if score is None or s < score:
+                meilleur, score = ks, s
+        return meilleur, score
+
+    choix = None
+    for n in range(2, min(n_max, len(bloc)) + 1):
+        ks, score = meilleure(n)
+        if ks is None:
             continue
-        a = largeur_ligne(bloc[:k], style, taille)
-        b = largeur_ligne(bloc[k:], style, taille)
-        s = max(a, b)
-        if score is None or s < score:
-            meilleur, score = k, s
-    if meilleur is None:
-        meilleur = len(bloc) // 2
-    return [bloc[:meilleur], bloc[meilleur:]]
+        choix = ks
+        if score <= ml["largeur_max_px"]:
+            break
+    if choix is None:  # aucune coupe autorisee : parts egales
+        n = min(n_max, len(bloc))
+        choix = tuple(i * len(bloc) // n for i in range(1, n))
+    bornes = (0,) + tuple(choix) + (len(bloc),)
+    return [bloc[a:b] for a, b in zip(bornes, bornes[1:]) if b > a]
 
 
 def horodater(blocs):
