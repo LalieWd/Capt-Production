@@ -563,9 +563,60 @@ def resoudre_style(client_saisi, nom_video):
     return style, nom, fichier_style, alias, alertes
 
 
+def nom_famille_police(chemin):
+    """Nom de famille d'un fichier .ttf/.otf (table « name », id 16 puis 1), ou None."""
+    import struct
+    try:
+        data = open(chemin, "rb").read()
+        nb = struct.unpack(">H", data[4:6])[0]
+        for i in range(nb):
+            tag, _, off, _ = struct.unpack(">4sIII", data[12 + 16 * i: 28 + 16 * i])
+            if tag != b"name":
+                continue
+            _, count, stor = struct.unpack(">HHH", data[off: off + 6])
+            noms = {}
+            for j in range(count):
+                pid, eid, lid, nid, ln, o = struct.unpack(">HHHHHH", data[off + 6 + 12 * j: off + 18 + 12 * j])
+                if nid not in (1, 16):
+                    continue
+                brut = data[off + stor + o: off + stor + o + ln]
+                txt = brut.decode("utf-16-be", "ignore") if pid in (0, 3) else brut.decode("latin-1", "ignore")
+                if txt.strip():
+                    noms.setdefault(nid, txt.strip())
+            return noms.get(16) or noms.get(1)
+    except Exception:
+        return None
+    return None
+
+
+def telecharger_police(p, alertes):
+    """Police importee depuis Oncue (police.url) : telechargee dans fonts/ ; renvoie son nom de famille ou None."""
+    url = p.get("url")
+    if not url or not str(url).startswith("https://"):
+        return None
+    ext = ".otf" if str(url).lower().split("?")[0].endswith(".otf") else ".ttf"
+    chemin = os.path.join(DOSSIER_POLICES, "oncue-" + re.sub(r"[^a-z0-9]+", "-", str(p.get("famille", "police")).lower()) + ext)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r, open(chemin, "wb") as f:
+            f.write(r.read(20 * 1024 * 1024))
+    except Exception as e:
+        alertes.append(f"police importee introuvable ({e}) : police de remplacement utilisee")
+        return None
+    nom = nom_famille_police(chemin)
+    if not nom:
+        alertes.append("police importee illisible : police de remplacement utilisee")
+        return None
+    p["fichier"] = os.path.basename(chemin)     # sert aussi a mesurer la largeur des lignes
+    return nom
+
+
 def resoudre_police(style, alertes):
     """Nom de police a utiliser dans l'ASS ; ajoute une alerte si la police du client est absente."""
     p = style["police"]
+    importee = telecharger_police(p, alertes)
+    if importee:
+        p["famille"] = p["nom_ass"] = importee
+        return importee
     fichier_police, alternatif = p.get("fichier"), p.get("fichier_alternatif")
     if trouver_police(fichier_police):
         return p["famille"] + (f" {p['graisse']}" if p.get("graisse") and p["graisse"] not in ("Regular", "Bold") else "")
@@ -651,7 +702,8 @@ def blocs_depuis_subs(subs, style):
         genre = genre_du_sous_titre(s)
         if genre and genre not in (style.get("genres_autorises") or render.GENRES):
             genre = None                      # genre non autorise pour ce style (ex. karaoke retire) : style de base
-        blocs.append({"debut": debut, "fin": fin, "mots": mots, "genre": genre})
+        emoji = str(s.get("emoji") or "").strip()[:16] if style.get("contenu", {}).get("emojis") else ""
+        blocs.append({"debut": debut, "fin": fin, "mots": mots, "genre": genre, "emoji": emoji or None})
     render.limiter_impact(blocs, style)
     blocs = render.couper_blocs_trop_longs(blocs, style)   # rien ne doit depasser du cadre du style
     # Temps de lecture : le bloc reste affiche ~0,8 s + 0,06 s par caractere (au plus 1,5 s apres la voix),
@@ -671,6 +723,11 @@ def blocs_depuis_subs(subs, style):
         cible = max(b["fin"] + 0.4, b["debut"] + max(1.0, nb_car / 14.0))
         limite = blocs[i + 1]["debut"] - 0.02 if i + 1 < len(blocs) else b["fin"] + 1.0
         b["fin"] = max(b["fin"], min(cible, limite))
+    if style.get("contenu", {}).get("afficher_silences"):
+        # Oncue « afficher pendant les silences » : le texte reste a l'ecran jusqu'au bloc suivant (pause de 4 s au plus)
+        for prev, cur in zip(blocs, blocs[1:]):
+            if 0 < cur["debut"] - prev["fin"] <= 4.0:
+                prev["fin"] = cur["debut"] - 0.02
     if not style.get("contenu", {}).get("ponctuation", True):
         for b in blocs:
             for m in b["mots"]:
@@ -737,6 +794,31 @@ def captures(video, blocs, sortie, n=6):
     return len(idx)
 
 
+def emojis_ffmpeg(liste, sortie, alertes):
+    """Telecharge les images Twemoji et construit le graphe ffmpeg qui les incruste. ([], "") si aucun emoji."""
+    dossier = os.path.join(sortie, "emojis")
+    os.makedirs(dossier, exist_ok=True)
+    entrees, etapes, n, perdus = [], [], 0, 0
+    for debut, fin, x, y, cote, emoji in liste:
+        code = render.code_twemoji(emoji)
+        chemin = os.path.join(dossier, code + ".png")
+        if not os.path.exists(chemin):
+            try:
+                with urllib.request.urlopen(render.TWEMOJI.format(code), timeout=15) as r, open(chemin, "wb") as f:
+                    f.write(r.read())
+            except Exception:
+                perdus += 1
+                continue
+        n += 1
+        entrees += ["-i", chemin]
+        etapes.append(f"[{n}:v]scale={cote}:{cote}[e{n}];[v{n - 1}][e{n}]overlay={x}:{y}:enable='between(t,{debut:.3f},{fin:.3f})'[v{n}]")
+    if perdus:
+        alertes.append(f"{perdus} emoji(s) introuvable(s) : non affiche(s)")
+    if not n:
+        return [], ""
+    return entrees, ";".join(etapes) + f";[v{n}]null[vout]"
+
+
 def phase_rendu(video, nom_video, client_saisi, sortie, subs_json, style_json):
     os.makedirs(sortie, exist_ok=True)
     subs = json.loads(subs_json) if subs_json and subs_json.strip() else []
@@ -771,8 +853,14 @@ def phase_rendu(video, nom_video, client_saisi, sortie, subs_json, style_json):
 
     sortie_mp4 = os.path.join(sortie, "subtitled.mp4")
     filtre = f"scale={largeur}:{hauteur},ass={os.path.join(sortie, 'subtitles.ass')}:fontsdir={DOSSIER_POLICES}"
-    subprocess.run(["ffmpeg", "-y", "-i", video, "-vf", filtre, "-c:v", "libx264", "-preset", "veryfast",
-                    "-crf", "24", "-pix_fmt", "yuv420p", "-c:a", "copy", sortie_mp4], check=True, capture_output=True)
+    entrees, graphe = emojis_ffmpeg(render.emojis_a_incruster(blocs, style, hauteur), sortie, alertes)
+    if graphe:
+        cmd = ["ffmpeg", "-y", "-i", video] + entrees + ["-filter_complex", f"[0:v]{filtre}[v0];" + graphe,
+               "-map", "[vout]", "-map", "0:a?"]
+    else:
+        cmd = ["ffmpeg", "-y", "-i", video, "-vf", filtre]
+    subprocess.run(cmd + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-c:a", "copy", sortie_mp4],
+                   check=True, capture_output=True)
     n_captures = captures(sortie_mp4, blocs, sortie)
 
     rapport = {"statut": "ok_avec_alertes" if alertes else "ok", "phase": "render", "client": nom or client_saisi or "",
