@@ -11,10 +11,6 @@ on:
         description: "Lien de telechargement direct de la video"
         required: false
         default: ""
-      drive_file_id:
-        description: "Identifiant d'un fichier Google Drive (telechargement direct, videos lourdes)"
-        required: false
-        default: ""
       job_id:
         description: "Identifiant du job (table jobs de Supabase). Si rempli : mode jobs (envoi dans Supabase Storage + rappel de n8n)"
         required: false
@@ -88,7 +84,6 @@ jobs:
       ATTEMPT: ${{ inputs.attempt }}
       TITLE: ${{ inputs.title }}
       CLIENT_CODE: ${{ inputs.client_code }}
-      DRIVE_ID: ${{ inputs.drive_file_id }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
@@ -119,33 +114,17 @@ jobs:
           fi
           ffmpeg -hide_banner -filters | grep -q " ass " && ffmpeg -hide_banner -encoders | grep -q libx264
 
-      - name: Se connecter a Google (sans cle)
-        id: google
-        if: ${{ inputs.drive_file_id != '' }}
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: projects/932617480820/locations/global/workloadIdentityPools/capt-github/providers/github
-          service_account: capt-lecture-drive@gen-lang-client-0475572474.iam.gserviceaccount.com
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
-
       - name: Recuperer la video
         env:
           VIDEO_PATH: ${{ inputs.video_path }}
           VIDEO_URL: ${{ inputs.video_url }}
-          DRIVE_FILE_ID: ${{ inputs.drive_file_id }}
-          GOOGLE_TOKEN: ${{ steps.google.outputs.access_token }}
         run: |
-          if [ -n "$DRIVE_FILE_ID" ]; then
-            CODE=$(curl -sSL --retry 3 -w "%{http_code}" -H "Authorization: Bearer $GOOGLE_TOKEN" \
-              "https://www.googleapis.com/drive/v3/files/${DRIVE_FILE_ID}?alt=media&supportsAllDrives=true" -o video.mp4)
-            if [ "$CODE" != "200" ]; then echo "Telechargement Drive refuse (HTTP $CODE) :"; head -c 600 video.mp4; echo; exit 1; fi
-          elif [ -n "$VIDEO_PATH" ]; then
+          if [ -n "$VIDEO_PATH" ]; then
             cp "$VIDEO_PATH" video.mp4
           elif [ -n "$VIDEO_URL" ]; then
             curl -fsSL "$VIDEO_URL" -o video.mp4
           else
-            echo "Aucune video fournie (drive_file_id, video_path ou video_url)"; exit 1
+            echo "Aucune video fournie (video_url ou video_path)"; exit 1
           fi
           ls -la video.mp4
 
@@ -215,7 +194,7 @@ jobs:
           args=(-fsS -X POST "$CALLBACK_URL"
             --form-string "status=success" --form-string "phase=render"
             --form-string "job_id=$JOB_ID" --form-string "revision=$REVISION" --form-string "attempt=$ATTEMPT"
-            --form-string "drive_file_id=$DRIVE_ID" --form-string "title=$TITLE" --form-string "client_code=$CLIENT_CODE"
+            --form-string "title=$TITLE" --form-string "client_code=$CLIENT_CODE"
             --form-string "run_url=$RUN_URL" --form-string "video_url=$MP4_URL" --form-string "srt_url=$SRT_URL"
             -F "subs=<out/subs_used.json" -F "style=<out/style_input.json" -F "errors=<out/errors.txt"
             -F "rapport=@out/report.json;type=application/json")
